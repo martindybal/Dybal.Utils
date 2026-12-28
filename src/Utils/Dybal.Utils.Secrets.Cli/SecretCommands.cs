@@ -56,7 +56,7 @@ internal sealed class SecretCommands(ConfigurationSecrets secrets, ConsoleSessio
                 JsonException => "Invalid JSON settings file.",
                 IOException or UnauthorizedAccessException => "Cannot read or replace the settings file. Check access and retry.",
                 AuthenticationFailedException or RequestFailedException => "Azure request failed. Check az login and key permissions.",
-                CryptographicException => "Invalid encrypted value, scope, path or key. Check your key version and permissions.",
+                CryptographicException error => error.Message,
                 ArgumentException => "Invalid scope name, key URI, path or value.",
                 _ => "The operation failed. No details were printed to protect sensitive information."
             });
@@ -86,8 +86,17 @@ internal sealed class SecretCommands(ConfigurationSecrets secrets, ConsoleSessio
         if (item.Kind is not (JsonTokenType.String or JsonTokenType.Null))
             throw new CommandException("Set accepts only an existing string or null. Add a null placeholder for a new secret.");
 
-        foreach (var setting in file.Encrypted)
-            ConfigurationSecrets.Inspect(setting.Value!, setting.Path, [scope]);
+        foreach (var setting in file.Encrypted.Where(setting => setting != item))
+        {
+            try
+            {
+                ConfigurationSecrets.Inspect(setting.Value!, setting.Path, [scope]);
+            }
+            catch (CryptographicException error)
+            {
+                console.Error.WriteLine($"Warning: {error.Message} Repair this path and run verify.");
+            }
+        }
 
         var value = await console.ReadSecretAsync(stdin, cancellationToken);
         var encrypted = await secrets.EncryptAsync(value, item.Path, scope, cancellationToken);

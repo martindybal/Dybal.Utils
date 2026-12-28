@@ -5,6 +5,9 @@ namespace Dybal.Utils.Secrets.Cli;
 
 internal sealed record ConsoleSession(TextReader Input, TextWriter Output, TextWriter Error, bool InputRedirected, bool OutputRedirected)
 {
+    public static TextReader OpenUtf8Input(Stream input) =>
+        new StreamReader(input, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true, throwOnInvalidBytes: true), detectEncodingFromByteOrderMarks: false);
+
     public async Task<string> ReadSecretAsync(bool stdin, CancellationToken cancellationToken)
     {
         if (stdin != InputRedirected)
@@ -30,7 +33,15 @@ internal sealed record ConsoleSession(TextReader Input, TextWriter Output, TextW
 
     private async Task<string> ReadPipeAsync(CancellationToken cancellationToken)
     {
-        var value = await Input.ReadToEndAsync(cancellationToken);
+        string value;
+        try
+        {
+            value = await Input.ReadToEndAsync(cancellationToken).WaitAsync(cancellationToken);
+        }
+        catch (DecoderFallbackException)
+        {
+            throw new CommandException("Standard input must contain valid UTF-8.");
+        }
         if (value.EndsWith("\r\n", StringComparison.Ordinal))
             return value[..^2];
         return value.EndsWith('\n') ? value[..^1] : value;

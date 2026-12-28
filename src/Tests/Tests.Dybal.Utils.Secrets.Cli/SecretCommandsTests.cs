@@ -125,6 +125,7 @@ public sealed class SecretCommandsTests : UnitTestsBase, IDisposable
 
         Assert.NotEqual(0, result.Code);
         Assert.Empty(result.Output);
+        Assert.Contains("setting 'B'", result.Error);
         Assert.DoesNotContain("synthetic failure", result.Error);
         Assert.DoesNotContain("alpha", result.Error);
         Assert.Equal(before, File.ReadAllBytes(file));
@@ -136,7 +137,6 @@ public sealed class SecretCommandsTests : UnitTestsBase, IDisposable
     [InlineData("""{"A":null, "N":{"X":[],"x":{}}}""")]
     [InlineData("""{"A":null, "N:O":null}""")]
     [InlineData("""{"A":null, "bad\nkey":null}""")]
-    [InlineData("""{"A":null, "unexpected":"enc:unknown:payload"}""")]
     [InlineData("""{"A":5}""")]
     [InlineData("""{"A":[] }""")]
     [InlineData("""{"A":"missing terminator}""")]
@@ -148,6 +148,41 @@ public sealed class SecretCommandsTests : UnitTestsBase, IDisposable
         Assert.DoesNotContain("sensitive", result.Error + result.Output);
         Assert.Equal(json, File.ReadAllText(file));
         Assert.Equal(0, keys.PublicKeyRequests);
+    }
+
+    [Fact]
+    public async Task SetRepairsShiftedArrayEntriesOneAtATimeAndWarnsAboutRemainingPaths()
+    {
+        File.WriteAllText(file, """{"Mail":[null,null]}""");
+        await SetAsync("Mail:0", "alpha");
+        await SetAsync("Mail:1", "beta");
+        File.WriteAllText(file, File.ReadAllText(file).Replace("[", "[null,"));
+
+        var first = await RunAsync(["set", file, "Mail:1", .. Options, "--stdin"], "first replacement");
+        Assert.Equal(0, first.Code);
+        Assert.Contains("Mail:2", first.Error);
+        Assert.DoesNotContain("Mail:1", first.Error);
+        Assert.DoesNotContain("enc:", first.Error);
+        Assert.DoesNotContain("first replacement", first.Error);
+        var invalid = await RunAsync(["verify", file, .. Options]);
+        Assert.NotEqual(0, invalid.Code);
+        Assert.Contains("Mail:2", invalid.Error);
+
+        var second = await RunAsync(["set", file, "Mail:2", .. Options, "--stdin"], "second replacement");
+        Assert.Equal(0, second.Code);
+        Assert.Empty(second.Error);
+        Assert.Equal(0, (await RunAsync(["verify", file, .. Options, "--decrypt"])).Code);
+    }
+
+    [Fact]
+    public async Task SetCanReplaceAnUnreadableTargetWithoutExposingItsContents()
+    {
+        File.WriteAllText(file, """{"A":"enc:unknown:example"}""");
+        var result = await RunAsync(["set", file, "A", .. Options, "--stdin"], "replacement");
+        Assert.Equal(0, result.Code);
+        Assert.Empty(result.Error);
+        Assert.DoesNotContain("example", result.Output);
+        Assert.Equal(0, (await RunAsync(["verify", file, .. Options, "--decrypt"])).Code);
     }
 
     [Fact]

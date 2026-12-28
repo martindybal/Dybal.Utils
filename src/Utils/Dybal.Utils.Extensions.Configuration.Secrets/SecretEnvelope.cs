@@ -1,10 +1,12 @@
-using Jose;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
+using Base64Url = Jose.Base64Url;
 
 namespace Dybal.Utils.Extensions.Configuration.Secrets;
 
-internal static class SecretEnvelope
+internal sealed class SecretEnvelope(
+    SecretScope scope, string protectedHeader, byte[] encryptedKey, byte[] nonce, byte[] ciphertext, byte[] tag)
 {
     internal const string Prefix = "enc:v1:";
     private const string Type = "dybal-config-v1";
@@ -16,7 +18,33 @@ internal static class SecretEnvelope
         ["ctx"] = scope.Name + "/" + CanonicalPath(path)
     };
 
-    internal static SecretScope Inspect(string value, string path, IReadOnlyCollection<SecretScope> scopes)
+    internal SecretScope Scope { get; } = scope;
+    internal byte[] EncryptedKey { get; } = encryptedKey;
+
+    internal string Decrypt(byte[] contentKey, CancellationToken cancellationToken)
+    {
+        byte[]? plaintext = null;
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (contentKey.Length != 32)
+                throw InvalidEnvelope();
+
+            plaintext = new byte[ciphertext.Length];
+            using var aes = new AesGcm(contentKey, 16);
+            aes.Decrypt(nonce, ciphertext, tag, plaintext, Encoding.ASCII.GetBytes(protectedHeader));
+            cancellationToken.ThrowIfCancellationRequested();
+            return new UTF8Encoding(false, true).GetString(plaintext);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(contentKey);
+            if (plaintext is not null)
+                CryptographicOperations.ZeroMemory(plaintext);
+        }
+    }
+
+    internal static SecretEnvelope Parse(string value, string path, IReadOnlyCollection<SecretScope> scopes)
     {
         ArgumentNullException.ThrowIfNull(value);
         ArgumentNullException.ThrowIfNull(scopes);
@@ -25,8 +53,14 @@ internal static class SecretEnvelope
             throw InvalidEnvelope();
 
         var fields = value[Prefix.Length..].Split('.', 6);
-        if (fields.Length != 5 || Decode(fields[1]).Length is not (256 or 384 or 512)
-            || Decode(fields[2]).Length != 12 || Decode(fields[4]).Length != 16 || Decode(fields[3]).Length == 0)
+        if (fields.Length != 5)
+            throw InvalidEnvelope();
+
+        var encryptedKey = Decode(fields[1]);
+        var nonce = Decode(fields[2]);
+        var ciphertext = Decode(fields[3]);
+        var tag = Decode(fields[4]);
+        if (encryptedKey.Length is not (256 or 384 or 512) || nonce.Length != 12 || tag.Length != 16 || ciphertext.Length == 0)
             throw InvalidEnvelope();
 
         var headers = ParseHeaders(Decode(fields[0]));
@@ -47,7 +81,7 @@ internal static class SecretEnvelope
             selected = scope;
         }
 
-        return selected ?? throw InvalidEnvelope();
+        return new SecretEnvelope(selected ?? throw InvalidEnvelope(), fields[0], encryptedKey, nonce, ciphertext, tag);
     }
 
     private static string CanonicalPath(string path)

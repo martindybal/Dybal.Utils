@@ -101,7 +101,7 @@ internal sealed class JsonSettingsFile
 
     private void EnsureUnchanged()
     {
-        if (File.GetAttributes(fileName).HasFlag(FileAttributes.ReparsePoint) ||
+        if (new FileInfo(fileName).LinkTarget is not null ||
             !content.AsSpan().SequenceEqual(File.ReadAllBytes(fileName)))
             throw new CommandException("The file is a link or has changed since it was read. No changes were written.");
     }

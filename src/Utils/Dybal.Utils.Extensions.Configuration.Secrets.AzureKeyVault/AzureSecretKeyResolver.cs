@@ -1,14 +1,16 @@
+using Azure;
 using Azure.Core;
 using Azure.Security.KeyVault.Keys.Cryptography;
+using System.Net;
 using System.Security.Cryptography;
 
 namespace Dybal.Utils.Extensions.Configuration.Secrets.AzureKeyVault;
 
-public sealed class AzureSecretKeyResolver : ISynchronousSecretKeyResolver, IDisposable
+public sealed class AzureSecretKeyResolver : ISynchronousSecretKeyResolver, IContentKeyDecryptor, IDisposable
 {
     private readonly Func<Uri, CryptographyClient> createClient;
-    private readonly Dictionary<Uri, KeyPair> keys = new();
-    private readonly SemaphoreSlim gate = new(1, 1);
+    private readonly Dictionary<Uri, KeyState> keys = new();
+    private readonly SemaphoreSlim rsaGate = new(1, 1);
     private bool disposed;
 
     public AzureSecretKeyResolver(TokenCredential credential)
@@ -19,92 +21,143 @@ public sealed class AzureSecretKeyResolver : ISynchronousSecretKeyResolver, IDis
 
     internal AzureSecretKeyResolver(Func<Uri, CryptographyClient> createClient) => this.createClient = createClient;
 
-    public async Task<RSA> GetPublicKeyAsync(SecretScope scope, CancellationToken cancellationToken) =>
-        (await GetKeysAsync(scope, cancellationToken).ConfigureAwait(false)).PublicKey;
+    public async Task<byte[]> DecryptContentKeyAsync(SecretScope scope, byte[] encryptedKey, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(encryptedKey);
+        cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            var client = GetState(scope.KeyId).Client;
+            var result = await client.DecryptAsync(EncryptionAlgorithm.RsaOaep256, encryptedKey, cancellationToken).ConfigureAwait(false);
+            return result.Plaintext;
+        }
+        catch (Exception error)
+        {
+            throw KeyFailure(error, cancellationToken);
+        }
+    }
 
-    public async Task<RSA> GetDecryptionKeyAsync(SecretScope scope, CancellationToken cancellationToken) =>
-        (await GetKeysAsync(scope, cancellationToken).ConfigureAwait(false)).VaultKey;
+    public byte[] DecryptContentKey(SecretScope scope, byte[] encryptedKey, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(encryptedKey);
+        cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            var client = GetState(scope.KeyId).Client;
+            return client.Decrypt(EncryptionAlgorithm.RsaOaep256, encryptedKey, cancellationToken).Plaintext;
+        }
+        catch (Exception error)
+        {
+            throw KeyFailure(error, cancellationToken);
+        }
+    }
+
+    public Task<RSA> GetPublicKeyAsync(SecretScope scope, CancellationToken cancellationToken) =>
+        GetRsaAsync(scope, publicOnly: true, cancellationToken);
+
+    public Task<RSA> GetDecryptionKeyAsync(SecretScope scope, CancellationToken cancellationToken) =>
+        GetRsaAsync(scope, publicOnly: false, cancellationToken);
 
     public RSA GetDecryptionKey(SecretScope scope, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(scope);
-        gate.Wait(cancellationToken);
+        rsaGate.Wait(cancellationToken);
         try
         {
-            ObjectDisposedException.ThrowIf(disposed, this);
-            var pair = keys.GetValueOrDefault(scope.KeyId)
-                ?? Cache(scope.KeyId, createClient(scope.KeyId).CreateRSA(cancellationToken));
-            return pair.VaultKey;
+            var state = GetState(scope.KeyId);
+            return state.VaultKey ??= state.Client.CreateRSA(cancellationToken);
         }
-        catch (Exception) when (!disposed)
+        catch (Exception error)
         {
-            throw LoadFailure(cancellationToken);
+            throw KeyFailure(error, cancellationToken);
         }
         finally
         {
-            gate.Release();
+            rsaGate.Release();
         }
     }
 
-    private async Task<KeyPair> GetKeysAsync(SecretScope scope, CancellationToken cancellationToken)
+    private async Task<RSA> GetRsaAsync(SecretScope scope, bool publicOnly, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(scope);
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await rsaGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            ObjectDisposedException.ThrowIf(disposed, this);
-            return keys.GetValueOrDefault(scope.KeyId)
-                ?? Cache(scope.KeyId, await createClient(scope.KeyId).CreateRSAAsync(cancellationToken).ConfigureAwait(false));
+            var state = GetState(scope.KeyId);
+            state.VaultKey ??= await state.Client.CreateRSAAsync(cancellationToken).ConfigureAwait(false);
+            if (!publicOnly)
+                return state.VaultKey;
+
+            return state.PublicKey ??= RSA.Create(state.VaultKey.ExportParameters(false));
         }
-        catch (Exception) when (!disposed)
+        catch (Exception error)
         {
-            throw LoadFailure(cancellationToken);
+            throw KeyFailure(error, cancellationToken);
         }
         finally
         {
-            gate.Release();
+            rsaGate.Release();
         }
     }
 
-    private KeyPair Cache(Uri keyId, RSA vaultKey)
+    private KeyState GetState(Uri keyId)
     {
-        try
+        lock (keys)
         {
-            var pair = new KeyPair(vaultKey, RSA.Create(vaultKey.ExportParameters(false)));
-            keys.Add(keyId, pair);
-            return pair;
-        }
-        catch
-        {
-            vaultKey.Dispose();
-            throw;
+            ObjectDisposedException.ThrowIf(disposed, this);
+            if (!keys.TryGetValue(keyId, out var state))
+            {
+                state = new KeyState(createClient(keyId));
+                keys.Add(keyId, state);
+            }
+
+            return state;
         }
     }
 
-    private static CryptographicException LoadFailure(CancellationToken cancellationToken)
+    private static Exception KeyFailure(Exception error, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return new CryptographicException("Could not load the approved Azure Key Vault key.");
+        const string message = "Key Vault request failed.";
+        return error switch
+        {
+            RequestFailedException request => new CryptographicException(message,
+                new HttpRequestException(message, null, request.Status > 0 ? (HttpStatusCode)request.Status : null)),
+            HttpRequestException http => new HttpRequestException(message, null, http.StatusCode),
+            ObjectDisposedException => new ObjectDisposedException(nameof(AzureSecretKeyResolver)),
+            TimeoutException or OperationCanceledException => new TimeoutException("Key Vault request timed out."),
+            _ => new CryptographicException("Could not use the approved Azure Key Vault key.")
+        };
     }
 
     public void Dispose()
     {
-        gate.Wait();
+        rsaGate.Wait();
         try
         {
-            foreach (var pair in keys.Values)
+            lock (keys)
             {
-                pair.PublicKey.Dispose();
-                pair.VaultKey.Dispose();
+                disposed = true;
+                foreach (var state in keys.Values)
+                {
+                    state.PublicKey?.Dispose();
+                    state.VaultKey?.Dispose();
+                }
+                keys.Clear();
             }
-            keys.Clear();
-            disposed = true;
         }
         finally
         {
-            gate.Release();
+            rsaGate.Release();
         }
     }
 
-    private sealed record KeyPair(RSA VaultKey, RSA PublicKey);
+    private sealed class KeyState(CryptographyClient client)
+    {
+        internal CryptographyClient Client { get; } = client;
+        internal RSA? VaultKey { get; set; }
+        internal RSA? PublicKey { get; set; }
+    }
 }

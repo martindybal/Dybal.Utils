@@ -1,7 +1,9 @@
 # Dybal.Utils.Secrets.Cli
 
-`dybal-secrets` is a .NET 8 tool for editing individual encrypted values in a JSON configuration file.
+`dybal-secrets` is a .NET tool for editing individual encrypted values in a JSON configuration file.
 It works with `Dybal.Utils.Extensions.Configuration.Secrets` and versioned Azure Key Vault RSA keys.
+It targets .NET 8 and can run on a newer major runtime when .NET 8 is absent.
+See [how the JSON format works](../Dybal.Utils.Extensions.Configuration.Secrets/readme.md) for a walkthrough.
 Each file uses one scope and one key version. Scope, path and version must also match the application's configuration.
 
 ## Setup
@@ -35,9 +37,12 @@ Add an empty slot to the desired file without writing a real secret into it.
 dybal-secrets set appsettings.Test.json Sms:Providers:0:Password --scope sample.test --key-id https://example.vault.azure.net/keys/settings/11111111111111111111111111111111
 ```
 
-Enter the value at the hidden prompt. Escape cancels. For automation, pipe a value from a trusted source into the tool with `--stdin`. It removes one final LF or CRLF and preserves other whitespace. Neither a plaintext command-line argument nor an empty value is accepted.
+Enter the value at the hidden prompt. Escape cancels. For automation, pipe a value from a trusted source into the tool with `--stdin`. Use UTF-8 with or without a UTF-8 BOM. Invalid UTF-8 is rejected before encryption.
+The tool removes one final LF or CRLF and preserves other whitespace. Neither a plaintext command-line argument nor an empty value is accepted.
 
-`set` replaces an existing string or null. It preserves other bytes, including whitespace, comments, escaped names, array order, trailing commas and a UTF-8 BOM. Names must be unique ignoring case. Use nested JSON properties and zero-based array indices. A colon separates path segments and cannot appear inside a property name. The encrypted token is bound to the path. Set a new value at the destination before removing an old path or changing array indices.
+`set` replaces an existing string or null. It preserves other bytes, including whitespace, comments, escaped names, array order, trailing commas and a UTF-8 BOM. Names must be unique ignoring case. Use nested JSON properties and zero-based array indices. A colon separates path segments and cannot appear inside a property name. The encrypted token is bound to the path. After renaming properties or moving array entries, use `set` on each affected path.
+It replaces the selected value even if its old header is invalid and warns about other invalid headers.
+Finish with `verify --decrypt` to check the entire file.
 
 ## Inspect safely
 

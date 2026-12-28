@@ -123,8 +123,36 @@ public class ConfigurationSecretsTests : IDisposable
         Assert.Same(Scope, ConfigurationSecrets.Inspect(changed, Path, [Scope]));
 
         var error = await Assert.ThrowsAsync<CryptographicException>(() => secrets.DecryptAsync(changed, Path, [Scope]));
+        Assert.Contains(Path, error.Message);
         Assert.DoesNotContain(input, error.ToString());
         Assert.DoesNotContain(changed, error.ToString());
+        Assert.Null(error.InnerException);
+    }
+
+    [Fact]
+    public async Task Decrypt_ReportsTheFailingPathAndSanitizedHttpStatus()
+    {
+        var encrypted = await secrets.EncryptAsync("sensitive example", Path, Scope);
+        var failing = new Moq.Mock<ISecretKeyResolver>();
+        failing.Setup(x => x.GetDecryptionKeyAsync(Scope, default))
+            .Throws(new HttpRequestException("private provider details", null, System.Net.HttpStatusCode.Forbidden));
+
+        var error = await Assert.ThrowsAsync<CryptographicException>(() =>
+            new ConfigurationSecrets(failing.Object).DecryptAsync(encrypted, Path, [Scope]));
+
+        Assert.Contains(Path, error.Message);
+        Assert.Contains("403", error.Message);
+        Assert.Equal(System.Net.HttpStatusCode.Forbidden, Assert.IsType<HttpRequestException>(error.InnerException).StatusCode);
+        Assert.DoesNotContain("private provider details", error.ToString());
+        Assert.DoesNotContain(encrypted, error.ToString());
+    }
+
+    [Fact]
+    public async Task Decrypt_RejectsMalformedValuesWithOnlyTheSelectedPath()
+    {
+        var error = await Assert.ThrowsAsync<CryptographicException>(() => secrets.DecryptAsync("enc:private-details", Path, [Scope]));
+        Assert.Contains(Path, error.Message);
+        Assert.DoesNotContain("private-details", error.ToString());
         Assert.Null(error.InnerException);
     }
 
